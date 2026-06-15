@@ -1,0 +1,813 @@
+--[[
+    NEON V2 - ULTIMATE CHEAT
+    Features:
+      - Auto Farm (auto-collect coins/items)
+      - ESP: Name + Role + Distance, Hitboxes (boxes), Tracers
+      - Highlight Murderer's knife/gun
+      - Auto Knife Throw (movable button, hold E to throw all)
+      - Hostage Mode (freeze all other players)
+      - Sheriff: Auto‑Shoot Murderer (Aimbot) + Shoot Button
+      - Auto Pickup Dropped Gun + Get Gun Button
+      - Fling Sheriff / Fling Murderer (push them)
+      - Anti‑Fling (protect yourself)
+      - Speed & Jump hacks
+      - FOV Slider (field of view)
+      - Player List → Teleport to selected player
+      - Noclip (walk through walls)
+    All buttons are draggable and toggleable.
+--]]
+
+-- Services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local LP = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+local Mouse = LP:GetMouse()
+
+-- Settings
+local Settings = {
+    -- ESP
+    ESP = true,
+    Hitbox = true,
+    Tracers = true,
+    ShowMurdererTools = true,
+    -- Auto Farm
+    AutoFarm = false,
+    -- Combat
+    AutoKnifeThrow = false,
+    HostageMode = false,
+    AutoShoot = false,      -- Sheriff auto-aim + shoot
+    AutoPickupGun = false,
+    -- Movement
+    NoClip = false,
+    Speed = 16,             -- default walkspeed
+    JumpPower = 50,         -- default jump power
+    FOV = 70,
+    -- Fling / AntiFling
+    FlingSheriff = false,
+    FlingMurderer = false,
+    AntiFling = false,
+}
+
+-- Internal
+local espObjects = {}       -- {player -> {label, box, tracer, toolIcon}}
+local radarGui = nil
+local noclipConn = nil
+local hue = 0
+local lastKillTime = 0
+local menuVisible = true
+local screenGui = nil
+local mainFrame = nil
+local toggleButton = nil
+local knifeButton = nil      -- movable knife throw button
+local shootButton = nil      -- movable shoot button
+local getGunButton = nil     -- movable get gun button
+local playerListFrame = nil
+local selectedPlayer = nil
+local autoFarmConnection = nil
+
+-- Helper: get role color (Red = Murderer, Blue = Sheriff, Green = Innocent)
+local function getRoleColor(role)
+    if role == "Murderer" then return Color3.fromRGB(255, 0, 0)
+    elseif role == "Sheriff" then return Color3.fromRGB(0, 100, 255)
+    else return Color3.fromRGB(0, 255, 0) end
+end
+
+-- Helper: get role string (based on tools)
+local function getRole(player)
+    if player == LP then return "You" end
+    local char = player.Character
+    if char then
+        for _, tool in pairs(char:GetChildren()) do
+            if tool:IsA("Tool") then
+                local name = tool.Name:lower()
+                if name:find("knife") or name:find("murderer") then return "Murderer"
+                elseif name:find("gun") or name:find("sheriff") then return "Sheriff" end
+            end
+        end
+    end
+    for _, tool in pairs(player.Backpack:GetChildren()) do
+        if tool:IsA("Tool") then
+            local name = tool.Name:lower()
+            if name:find("knife") or name:find("murderer") then return "Murderer"
+            elseif name:find("gun") or name:find("sheriff") then return "Sheriff" end
+        end
+    end
+    return "Innocent"
+end
+
+-- Check if player has a knife (Murderer) or gun (Sheriff)
+local function hasKnife(player)
+    local char = player.Character
+    if not char then return false end
+    for _, tool in pairs(char:GetChildren()) do
+        if tool:IsA("Tool") and (tool.Name:lower():find("knife") or tool.Name:lower():find("murderer")) then
+            return true
+        end
+    end
+    return false
+end
+
+local function hasGun(player)
+    local char = player.Character
+    if not char then return false end
+    for _, tool in pairs(char:GetChildren()) do
+        if tool:IsA("Tool") and (tool.Name:lower():find("gun") or tool.Name:lower():find("sheriff")) then
+            return true
+        end
+    end
+    return false
+end
+
+-- ========== AUTO FARM (collect nearest item/coin) ==========
+local function autoFarm()
+    if not Settings.AutoFarm then
+        if autoFarmConnection then autoFarmConnection:Disconnect() end
+        return
+    end
+    if autoFarmConnection then autoFarmConnection:Disconnect() end
+    autoFarmConnection = RunService.RenderStepped:Connect(function()
+        local char = LP.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        local nearestItem = nil
+        local nearestDist = 10
+        for _, obj in pairs(workspace:GetDescendants()) do
+            if obj:IsA("BasePart") and (obj.Name:lower():find("coin") or obj.Name:lower():find("money") or obj.Name:lower():find("drop") or obj:FindFirstChild("TouchInterest")) then
+                local dist = (hrp.Position - obj.Position).Magnitude
+                if dist < nearestDist and dist < 8 then
+                    nearestDist = dist
+                    nearestItem = obj
+                end
+            end
+        end
+        if nearestItem then
+            local humanoid = char:FindFirstChild("Humanoid")
+            if humanoid then
+                humanoid:MoveTo(nearestItem.Position)
+            end
+        end
+    end)
+end
+
+-- ========== ESP: Name, Hitbox, Tracers, Murderer Tools ==========
+local function updateESP()
+    if not Settings.ESP then
+        for _, v in pairs(espObjects) do
+            if v.label then v.label:Destroy() end
+            if v.box then v.box:Destroy() end
+            if v.tracer then v.tracer:Destroy() end
+            if v.toolIcon then v.toolIcon:Destroy() end
+        end
+        espObjects = {}
+        return
+    end
+    
+    local centerScreen = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+            local hrp = plr.Character.HumanoidRootPart
+            local pos, onScreen = Camera:WorldToViewportPoint(hrp.Position)
+            local role = getRole(plr)
+            local col = getRoleColor(role)
+            local dist = (LP.Character and LP.Character:FindFirstChild("HumanoidRootPart") and 
+                         (hrp.Position - LP.Character.HumanoidRootPart.Position).Magnitude or 0)
+            local text = string.format("%s [%s] %.0fm", plr.Name, role, dist)
+            
+            if not espObjects[plr] then
+                -- Name label
+                local label = Instance.new("TextLabel")
+                label.BackgroundTransparency = 1
+                label.TextStrokeTransparency = 0.3
+                label.TextColor3 = col
+                label.Font = Enum.Font.GothamBold
+                label.TextSize = 13
+                label.Parent = screenGui
+                -- Hitbox (box around character)
+                local box = nil
+                if Settings.Hitbox then
+                    box = Instance.new("Frame")
+                    box.BackgroundTransparency = 0.7
+                    box.BorderSizePixel = 1
+                    box.BorderColor3 = col
+                    box.BackgroundColor3 = col
+                    box.Size = UDim2.new(0, 60, 0, 80)
+                    box.Parent = screenGui
+                end
+                -- Tracer line
+                local tracer = nil
+                if Settings.Tracers then
+                    tracer = Instance.new("Frame")
+                    tracer.BackgroundColor3 = col
+                    tracer.BorderSizePixel = 0
+                    tracer.BackgroundTransparency = 0.5
+                    tracer.Parent = screenGui
+                end
+                -- Murderer tool icon (knife/gun)
+                local toolIcon = nil
+                if Settings.ShowMurdererTools then
+                    toolIcon = Instance.new("TextLabel")
+                    toolIcon.BackgroundTransparency = 1
+                    toolIcon.Text = ""
+                    toolIcon.Font = Enum.Font.GothamBold
+                    toolIcon.TextSize = 20
+                    toolIcon.Parent = screenGui
+                end
+                espObjects[plr] = {label = label, box = box, tracer = tracer, toolIcon = toolIcon}
+            end
+            
+            local data = espObjects[plr]
+            data.label.TextColor3 = col
+            if data.box then data.box.BorderColor3 = col end
+            if data.tracer then data.tracer.BackgroundColor3 = col end
+            if data.toolIcon then
+                if hasKnife(plr) then data.toolIcon.Text = "🔪"
+                elseif hasGun(plr) then data.toolIcon.Text = "🔫"
+                else data.toolIcon.Text = "" end
+                data.toolIcon.TextColor3 = col
+            end
+            
+            if onScreen then
+                data.label.Text = text
+                data.label.Position = UDim2.new(0, pos.X - 100, 0, pos.Y - 25)
+                data.label.Size = UDim2.new(0, 200, 0, 20)
+                data.label.Visible = true
+                
+                if Settings.Hitbox and data.box then
+                    local sizeOnScreen = 100 / (pos.Z or 1)  -- approximate scaling
+                    data.box.Size = UDim2.new(0, sizeOnScreen, 0, sizeOnScreen * 1.5)
+                    data.box.Position = UDim2.new(0, pos.X - sizeOnScreen/2, 0, pos.Y - sizeOnScreen*0.75)
+                    data.box.Visible = true
+                elseif data.box then data.box.Visible = false end
+                
+                if Settings.Tracers and data.tracer then
+                    local startPos = centerScreen
+                    local endPos = Vector2.new(pos.X, pos.Y)
+                    local length = (endPos - startPos).Magnitude
+                    local angle = math.atan2(endPos.Y - startPos.Y, endPos.X - startPos.X)
+                    data.tracer.Position = UDim2.new(0, startPos.X, 0, startPos.Y)
+                    data.tracer.Size = UDim2.new(0, length, 0, 2)
+                    data.tracer.Rotation = math.deg(angle)
+                    data.tracer.Visible = true
+                elseif data.tracer then data.tracer.Visible = false end
+                
+                if Settings.ShowMurdererTools and data.toolIcon and data.toolIcon.Text ~= "" then
+                    data.toolIcon.Position = UDim2.new(0, pos.X - 15, 0, pos.Y - 50)
+                    data.toolIcon.Size = UDim2.new(0, 30, 0, 30)
+                    data.toolIcon.Visible = true
+                elseif data.toolIcon then data.toolIcon.Visible = false end
+            else
+                data.label.Visible = false
+                if data.box then data.box.Visible = false end
+                if data.tracer then data.tracer.Visible = false end
+                if data.toolIcon then data.toolIcon.Visible = false end
+            end
+        elseif espObjects[plr] then
+            local data = espObjects[plr]
+            data.label.Visible = false
+            if data.box then data.box.Visible = false end
+            if data.tracer then data.tracer.Visible = false end
+            if data.toolIcon then data.toolIcon.Visible = false end
+        end
+    end
+    
+    -- Cleanup dead players
+    for plr, data in pairs(espObjects) do
+        if not plr or not plr.Parent then
+            data.label:Destroy()
+            if data.box then data.box:Destroy() end
+            if data.tracer then data.tracer:Destroy() end
+            if data.toolIcon then data.toolIcon:Destroy() end
+            espObjects[plr] = nil
+        end
+    end
+end
+
+-- ========== AUTO KNIFE THROW (Murderer) ==========
+local function throwKnifeAt(targetPos)
+    local char = LP.Character
+    if not char then return end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    -- Simulate knife throw: activate tool
+    tool:Activate()
+    -- Optionally send remote if needed
+    local remote = tool:FindFirstChild("ThrowRemote") or tool:FindFirstChild("KnifeThrow")
+    if remote and remote:IsA("RemoteEvent") then
+        remote:FireServer(targetPos)
+    end
+end
+
+local function autoKnifeThrowLoop()
+    if not Settings.AutoKnifeThrow then return end
+    local char = LP.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character and getRole(plr) ~= "Murderer" then
+            local targetPart = plr.Character:FindFirstChild("Head") or plr.Character:FindFirstChild("HumanoidRootPart")
+            if targetPart then
+                throwKnifeAt(targetPart.Position)
+                task.wait(0.2)
+            end
+        end
+    end
+end
+
+-- Hold E to throw knives continuously
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == Enum.KeyCode.E then
+        while UserInputService:IsKeyDown(Enum.KeyCode.E) and Settings.AutoKnifeThrow do
+            autoKnifeThrowLoop()
+            task.wait(0.1)
+        end
+    end
+end)
+
+-- ========== HOSTAGE MODE (Freeze all other players) ==========
+local hostageConnection = nil
+local function setHostageMode()
+    if hostageConnection then hostageConnection:Disconnect() end
+    if not Settings.HostageMode then return end
+    hostageConnection = RunService.Stepped:Connect(function()
+        for _, plr in pairs(Players:GetPlayers()) do
+            if plr ~= LP and plr.Character then
+                local humanoid = plr.Character:FindFirstChild("Humanoid")
+                if humanoid then
+                    humanoid.WalkSpeed = 0
+                    humanoid.JumpPower = 0
+                end
+            end
+        end
+    end)
+end
+
+-- ========== SHERIFF AUTO SHOOT + SHOOT BUTTON ==========
+local function shootAt(targetPos)
+    local char = LP.Character
+    if not char then return end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    tool:Activate()
+    local remote = tool:FindFirstChild("Shoot") or tool:FindFirstChild("Fire") or tool:FindFirstChild("GunEvent")
+    if remote and remote:IsA("RemoteEvent") then
+        remote:FireServer(targetPos)
+    end
+end
+
+local function autoShootLoop()
+    if not Settings.AutoShoot then return end
+    local char = LP.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character and getRole(plr) == "Murderer" then
+            local targetPart = plr.Character:FindFirstChild("Head") or plr.Character:FindFirstChild("HumanoidRootPart")
+            if targetPart then
+                local screenPos, onScreen = Camera:WorldToViewportPoint(targetPart.Position)
+                if onScreen then
+                    shootAt(targetPart.Position)
+                    task.wait(0.2)
+                end
+            end
+        end
+    end
+end
+
+-- ========== AUTO PICKUP DROPPED GUN ==========
+local function getDroppedGun()
+    local char = LP.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local nearestGun = nil
+    local nearestDist = 5
+    for _, obj in pairs(workspace:GetDescendants()) do
+        if obj:IsA("Tool") and (obj.Name:lower():find("gun") or obj.Name:lower():find("sheriff")) then
+            local dist = (hrp.Position - obj.Parent.Position).Magnitude
+            if dist < nearestDist then
+                nearestDist = dist
+                nearestGun = obj
+            end
+        end
+    end
+    if nearestGun then
+        local character = LP.Character
+        if character then
+            nearestGun.Parent = character
+        end
+    end
+end
+
+local function autoPickupLoop()
+    if not Settings.AutoPickupGun then return end
+    getDroppedGun()
+    task.wait(0.5)
+end
+
+-- ========== FLING SHERIFF / FLING MURDERER ==========
+local function flingPlayer(targetPlayer)
+    if not targetPlayer or not targetPlayer.Character then return end
+    local targetHRP = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not targetHRP then return end
+    local velocity = Vector3.new(math.random(-100,100), math.random(50,150), math.random(-100,100))
+    targetHRP.Velocity = velocity
+end
+
+local function flingLoop()
+    if Settings.FlingSheriff then
+        for _, plr in pairs(Players:GetPlayers()) do
+            if plr ~= LP and getRole(plr) == "Sheriff" then
+                flingPlayer(plr)
+                task.wait(0.2)
+            end
+        end
+    end
+    if Settings.FlingMurderer then
+        for _, plr in pairs(Players:GetPlayers()) do
+            if plr ~= LP and getRole(plr) == "Murderer" then
+                flingPlayer(plr)
+                task.wait(0.2)
+            end
+        end
+    end
+end
+
+-- ========== ANTI FLING (keep character stable) ==========
+local antiFlingConn = nil
+local function antiFling()
+    if not Settings.AntiFling then
+        if antiFlingConn then antiFlingConn:Disconnect() end
+        return
+    end
+    if antiFlingConn then antiFlingConn:Disconnect() end
+    antiFlingConn = RunService.Stepped:Connect(function()
+        local char = LP.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp.Velocity.Magnitude > 100 then
+            hrp.Velocity = Vector3.new(0,0,0)
+        end
+    end)
+end
+
+-- ========== SPEED & JUMP HACKS ==========
+local function applyMovement()
+    local char = LP.Character
+    if not char then return end
+    local humanoid = char:FindFirstChild("Humanoid")
+    if humanoid then
+        humanoid.WalkSpeed = Settings.Speed
+        humanoid.JumpPower = Settings.JumpPower
+    end
+end
+
+-- ========== FOV SLIDER ==========
+local function setFOV()
+    Camera.FieldOfView = Settings.FOV
+end
+
+-- ========== NOCLIP ==========
+local function toggleNoclip()
+    if Settings.NoClip then
+        if noclipConn then noclipConn:Disconnect() end
+        noclipConn = RunService.Stepped:Connect(function()
+            local char = LP.Character
+            if char then
+                for _, part in pairs(char:GetDescendants()) do
+                    if part:IsA("BasePart") then part.CanCollide = false end
+                end
+            end
+        end)
+    else
+        if noclipConn then noclipConn:Disconnect() end
+        local char = LP.Character
+        if char then
+            for _, part in pairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then part.CanCollide = true end
+            end
+        end
+    end
+end
+
+-- ========== PLAYER LIST & TELEPORT ==========
+local function updatePlayerList()
+    if not playerListFrame then return end
+    for _, child in pairs(playerListFrame:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+    local y = 10
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(0, 200, 0, 30)
+            btn.Position = UDim2.new(0, 10, 0, y)
+            btn.Text = plr.Name .. " (" .. getRole(plr) .. ")"
+            btn.BackgroundColor3 = Color3.fromRGB(45,45,55)
+            btn.TextColor3 = Color3.fromRGB(255,255,255)
+            btn.Font = Enum.Font.Gotham
+            btn.TextSize = 12
+            btn.Parent = playerListFrame
+            btn.MouseButton1Click:Connect(function()
+                selectedPlayer = plr
+                -- Teleport to player
+                if LP.Character and LP.Character:FindFirstChild("HumanoidRootPart") and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+                    LP.Character.HumanoidRootPart.CFrame = plr.Character.HumanoidRootPart.CFrame * CFrame.new(0, 2, 0)
+                end
+            end)
+            y = y + 35
+        end
+    end
+    playerListFrame.CanvasSize = UDim2.new(0,0,0, y+10)
+end
+
+-- ========== CREATE MOVABLE BUTTONS ==========
+local function makeMovableButton(btn, startPos)
+    local dragging = false
+    local dragStart = nil
+    local btnStartPos = nil
+    btn.MouseButton1Down:Connect(function()
+        dragging = true
+        dragStart = Vector2.new(Mouse.X, Mouse.Y)
+        btnStartPos = btn.Position
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = Vector2.new(Mouse.X, Mouse.Y) - dragStart
+            local newX = btnStartPos.X.Offset + delta.X
+            local newY = btnStartPos.Y.Offset + delta.Y
+            btn.Position = UDim2.new(0, newX, 0, newY)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end)
+end
+
+local function createKnifeThrowButton()
+    knifeButton = Instance.new("TextButton")
+    knifeButton.Size = UDim2.new(0, 120, 0, 40)
+    knifeButton.Position = UDim2.new(0.5, -60, 0.8, 0)
+    knifeButton.Text = "🔪 THROW ALL"
+    knifeButton.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+    knifeButton.TextColor3 = Color3.fromRGB(255,255,255)
+    knifeButton.Font = Enum.Font.GothamBold
+    knifeButton.TextSize = 14
+    knifeButton.Parent = screenGui
+    makeMovableButton(knifeButton, knifeButton.Position)
+    knifeButton.MouseButton1Click:Connect(function()
+        autoKnifeThrowLoop()
+    end)
+end
+
+local function createShootButton()
+    shootButton = Instance.new("TextButton")
+    shootButton.Size = UDim2.new(0, 120, 0, 40)
+    shootButton.Position = UDim2.new(0.5, -60, 0.85, 0)
+    shootButton.Text = "🔫 SHOOT MURDERER"
+    shootButton.BackgroundColor3 = Color3.fromRGB(50, 100, 255)
+    shootButton.TextColor3 = Color3.fromRGB(255,255,255)
+    shootButton.Font = Enum.Font.GothamBold
+    shootButton.TextSize = 14
+    shootButton.Parent = screenGui
+    makeMovableButton(shootButton, shootButton.Position)
+    shootButton.MouseButton1Click:Connect(function()
+        for _, plr in pairs(Players:GetPlayers()) do
+            if plr ~= LP and getRole(plr) == "Murderer" and plr.Character then
+                local target = plr.Character:FindFirstChild("Head") or plr.Character:FindFirstChild("HumanoidRootPart")
+                if target then shootAt(target.Position) end
+                break
+            end
+        end
+    end)
+end
+
+local function createGetGunButton()
+    getGunButton = Instance.new("TextButton")
+    getGunButton.Size = UDim2.new(0, 120, 0, 40)
+    getGunButton.Position = UDim2.new(0.5, -60, 0.9, 0)
+    getGunButton.Text = "🔫 GET DROPPED GUN"
+    getGunButton.BackgroundColor3 = Color3.fromRGB(100, 100, 100)
+    getGunButton.TextColor3 = Color3.fromRGB(255,255,255)
+    getGunButton.Font = Enum.Font.GothamBold
+    getGunButton.TextSize = 12
+    getGunButton.Parent = screenGui
+    makeMovableButton(getGunButton, getGunButton.Position)
+    getGunButton.MouseButton1Click:Connect(function()
+        getDroppedGun()
+    end)
+end
+
+-- ========== MAIN MENU GUI ==========
+screenGui = Instance.new("ScreenGui")
+screenGui.Name = "NEON_V2"
+screenGui.Parent = LP.PlayerGui or game:GetService("CoreGui")
+screenGui.ResetOnSpawn = false
+
+mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 400, 0, 550)
+mainFrame.Position = UDim2.new(0, 10, 0, 10)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
+mainFrame.BackgroundTransparency = 0.15
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Parent = screenGui
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 12)
+corner.Parent = mainFrame
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1,0,0,35)
+titleBar.BackgroundColor3 = Color3.fromRGB(30, 32, 42)
+titleBar.Parent = mainFrame
+local titleText = Instance.new("TextLabel")
+titleText.Size = UDim2.new(1,-40,1,0)
+titleText.Position = UDim2.new(0,12,0,0)
+titleText.BackgroundTransparency = 1
+titleText.Text = "NEON V2 - ULTIMATE"
+titleText.TextColor3 = Color3.fromRGB(255,255,255)
+titleText.Font = Enum.Font.GothamBold
+titleText.TextSize = 16
+titleText.TextXAlignment = Enum.TextXAlignment.Left
+titleText.Parent = titleBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0,30,0,30)
+closeBtn.Position = UDim2.new(1,-35,0,2)
+closeBtn.BackgroundColor3 = Color3.fromRGB(50,52,62)
+closeBtn.Text = "✕"
+closeBtn.TextColor3 = Color3.fromRGB(220,220,220)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 16
+closeBtn.Parent = titleBar
+closeBtn.MouseButton1Click:Connect(function() screenGui:Destroy() end)
+
+local scrollFrame = Instance.new("ScrollingFrame")
+scrollFrame.Size = UDim2.new(1,-20,1,-45)
+scrollFrame.Position = UDim2.new(0,10,0,45)
+scrollFrame.BackgroundTransparency = 1
+scrollFrame.CanvasSize = UDim2.new(0,0,0,800)
+scrollFrame.ScrollBarThickness = 4
+scrollFrame.Parent = mainFrame
+
+local function createToggle(parent, text, setting, yPos)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 360, 0, 35)
+    btn.Position = UDim2.new(0, 10, 0, yPos)
+    btn.BackgroundColor3 = Color3.fromRGB(40, 44, 52)
+    btn.Text = text .. ": " .. (Settings[setting] and "ON" or "OFF")
+    btn.TextColor3 = Color3.fromRGB(240,240,240)
+    btn.Font = Enum.Font.Gotham
+    btn.TextSize = 13
+    btn.Parent = parent
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 6)
+    btnCorner.Parent = btn
+    btn.MouseButton1Click:Connect(function()
+        Settings[setting] = not Settings[setting]
+        btn.Text = text .. ": " .. (Settings[setting] and "ON" or "OFF")
+        if setting == "NoClip" then toggleNoclip()
+        elseif setting == "AutoFarm" then autoFarm()
+        elseif setting == "HostageMode" then setHostageMode()
+        elseif setting == "AntiFling" then antiFling()
+        end
+    end)
+    return btn
+end
+
+local function createSlider(parent, text, setting, min, max, yPos)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 360, 0, 50)
+    frame.Position = UDim2.new(0, 10, 0, yPos)
+    frame.BackgroundColor3 = Color3.fromRGB(40,44,52)
+    frame.Parent = parent
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1,0,0,20)
+    label.BackgroundTransparency = 1
+    label.Text = text .. ": " .. tostring(Settings[setting])
+    label.TextColor3 = Color3.fromRGB(255,255,255)
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 12
+    label.Parent = frame
+    local slider = Instance.new("Frame")
+    slider.Size = UDim2.new(0.9,0,0,4)
+    slider.Position = UDim2.new(0.05,0,0.7,0)
+    slider.BackgroundColor3 = Color3.fromRGB(100,100,100)
+    slider.Parent = frame
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0,10,0,10)
+    knob.Position = UDim2.new((Settings[setting]-min)/(max-min), -5, 0, -3)
+    knob.BackgroundColor3 = Color3.fromRGB(255,255,255)
+    knob.Parent = slider
+    local dragging = false
+    knob.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local relativeX = math.clamp((input.Position.X - slider.AbsolutePosition.X) / slider.AbsoluteSize.X, 0, 1)
+            local val = min + relativeX * (max - min)
+            Settings[setting] = math.floor(val)
+            label.Text = text .. ": " .. tostring(Settings[setting])
+            knob.Position = UDim2.new(relativeX, -5, 0, -3)
+            if setting == "Speed" then applyMovement() end
+            if setting == "JumpPower" then applyMovement() end
+            if setting == "FOV" then setFOV() end
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end)
+    return frame
+end
+
+-- Build toggles
+local y = 10
+createToggle(scrollFrame, "ESP (Name/Hitbox/Tracers)", "ESP", y); y = y + 40
+createToggle(scrollFrame, "Hitbox ESP", "Hitbox", y); y = y + 40
+createToggle(scrollFrame, "Tracers", "Tracers", y); y = y + 40
+createToggle(scrollFrame, "Show Murderer Tools", "ShowMurdererTools", y); y = y + 40
+createToggle(scrollFrame, "Auto Farm (Coins/Items)", "AutoFarm", y); y = y + 40
+createToggle(scrollFrame, "Auto Knife Throw (Hold E)", "AutoKnifeThrow", y); y = y + 40
+createToggle(scrollFrame, "Hostage Mode (Freeze All)", "HostageMode", y); y = y + 40
+createToggle(scrollFrame, "Sheriff Auto Shoot", "AutoShoot", y); y = y + 40
+createToggle(scrollFrame, "Auto Pickup Dropped Gun", "AutoPickupGun", y); y = y + 40
+createToggle(scrollFrame, "Fling Sheriff", "FlingSheriff", y); y = y + 40
+createToggle(scrollFrame, "Fling Murderer", "FlingMurderer", y); y = y + 40
+createToggle(scrollFrame, "Anti Fling", "AntiFling", y); y = y + 40
+createToggle(scrollFrame, "Noclip", "NoClip", y); y = y + 40
+createSlider(scrollFrame, "Walk Speed", "Speed", 16, 200, y); y = y + 60
+createSlider(scrollFrame, "Jump Power", "JumpPower", 50, 200, y); y = y + 60
+createSlider(scrollFrame, "FOV", "FOV", 70, 120, y); y = y + 60
+
+-- Player List Frame
+playerListFrame = Instance.new("ScrollingFrame")
+playerListFrame.Size = UDim2.new(0, 230, 0, 200)
+playerListFrame.Position = UDim2.new(1, -240, 0, 10)
+playerListFrame.BackgroundColor3 = Color3.fromRGB(0,0,0)
+playerListFrame.BackgroundTransparency = 0.5
+playerListFrame.BorderSizePixel = 1
+playerListFrame.BorderColor3 = Color3.fromRGB(255,255,255)
+playerListFrame.CanvasSize = UDim2.new(0,0,0,200)
+playerListFrame.ScrollBarThickness = 4
+playerListFrame.Parent = screenGui
+local refreshBtn = Instance.new("TextButton")
+refreshBtn.Size = UDim2.new(0, 60, 0, 20)
+refreshBtn.Position = UDim2.new(1, -70, 0, 215)
+refreshBtn.Text = "Refresh"
+refreshBtn.BackgroundColor3 = Color3.fromRGB(80,80,90)
+refreshBtn.Parent = screenGui
+refreshBtn.MouseButton1Click:Connect(updatePlayerList)
+updatePlayerList()
+
+-- Status label
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -20, 0, 25)
+statusLabel.Position = UDim2.new(0, 10, 1, -30)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Role: Unknown"
+statusLabel.TextColor3 = Color3.fromRGB(180,180,180)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 12
+statusLabel.Parent = mainFrame
+
+task.spawn(function()
+    while screenGui and screenGui.Parent do
+        statusLabel.Text = "Your Role: " .. getRole(LP)
+        applyMovement()
+        if Settings.AutoShoot then autoShootLoop() end
+        if Settings.AutoPickupGun then autoPickupLoop() end
+        if Settings.FlingSheriff or Settings.FlingMurderer then flingLoop() end
+        if Settings.HostageMode then setHostageMode() end
+        setFOV()
+        task.wait(0.3)
+    end
+end)
+
+-- Create movable action buttons
+createKnifeThrowButton()
+createShootButton()
+createGetGunButton()
+
+-- Start loops
+RunService.RenderStepped:Connect(updateESP)
+toggleNoclip()
+autoFarm()
+antiFling()
+setHostageMode()
+
+-- Chat message
+LP:Chat("NEON V2 ULTIMATE loaded | All features ready | Movable buttons | Hold E to knife spam")
